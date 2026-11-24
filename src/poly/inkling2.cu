@@ -518,6 +518,14 @@ void Inkling2::load_geometry() {
                    stderr);
     const char* decode = std::getenv("STRATA_INKLING_DECODE");
     decode_ = decode && decode[0] == '1' && decode[1] == '\0';
+    const char* gpu_route = std::getenv("STRATA_INKLING_GPU_ROUTE");
+    gpu_route_ = gpu_route && gpu_route[0] == '1' && gpu_route[1] == '\0';
+    if (gpu_route_)
+        std::fputs("strata-poly: STRATA_INKLING_GPU_ROUTE=1: prefill expert selection on the card\n", stderr);
+    const char* keep = std::getenv("STRATA_INKLING_KEEP_EXPERT_PAGES");
+    keep_expert_pages_ = keep && keep[0] == '1' && keep[1] == '\0';
+    if (keep_expert_pages_)
+        std::fputs("strata-poly: STRATA_INKLING_KEEP_EXPERT_PAGES=1: retain mapped experts between requests\n", stderr);
     wave_gemv_ = head_warps_ = situ_q8_ = decode_;
     // A miss in a once-visited layer (0-5, 18-23) stalls the card: the CPU's experts there are 2-3 a visit and the
     // card waited 200-340 us a visit for them, against 5-70 us in the core visits, whose card experts hide one or two.
@@ -529,16 +537,19 @@ void Inkling2::load_geometry() {
             if (il < kStart || il >= kStart + kCore) use_w_[(size_t) il] = 2.f;
     }
     if (decode_) std::fputs("strata-poly: STRATA_INKLING_DECODE=1: decode kernels for a few tokens at a time\n", stderr);
+    const bool gfx103x = kernels::gfx_arch_is(p.gcnArchName, "gfx1030") ||
+                         kernels::gfx_arch_is(p.gcnArchName, "gfx1031");
     const char* q4_slots = std::getenv("STRATA_INKLING_Q4_0_SLOTS");
-    inkling_q4_0_slots_ = decode_ && kernels::gfx_arch_is(p.gcnArchName, "gfx1031") &&
+    inkling_q4_0_slots_ = decode_ && gfx103x &&
                          q4_slots && q4_slots[0] == '1' && q4_slots[1] == '\0';
     if (inkling_q4_0_slots_)
-        std::fputs("strata-poly: STRATA_INKLING_Q4_0_SLOTS=1: four-row expert MMVQ on gfx1031\n", stderr);
+        std::fprintf(stderr, "strata-poly: STRATA_INKLING_Q4_0_SLOTS=1: four-row expert MMVQ on %s\n", p.gcnArchName);
     const char* q4_dense = std::getenv("STRATA_INKLING_Q4_0_DENSE");
-    dense_q4_0_ = decode_ && kernels::gfx_arch_is(p.gcnArchName, "gfx1031") &&
+    dense_q4_0_ = decode_ && gfx103x &&
                   q4_dense && q4_dense[0] == '1' && q4_dense[1] == '\0';
     if (dense_q4_0_)
-        std::fputs("strata-poly: STRATA_INKLING_Q4_0_DENSE=1: grouped four-row Q4_0 projections on gfx1031\n", stderr);
+        std::fprintf(stderr, "strata-poly: STRATA_INKLING_Q4_0_DENSE=1: grouped four-row Q4_0 projections on %s\n",
+                     p.gcnArchName);
     const char* norm_q8 = std::getenv("STRATA_INKLING_NORM_Q8");
     norm_q8_ = decode_ && norm_q8 && norm_q8[0] == '1' && norm_q8[1] == '\0';
     if (norm_q8_)
@@ -612,20 +623,20 @@ void Inkling2::load_geometry() {
     clamp_exp_.assign(kPhysical + 1, INFINITY);
     if (drafter) {
         const char* reuse_v = std::getenv("STRATA_INKLING_DSPARK_REUSE_V");
-        ds_reuse_v_ = kernels::gfx_arch_is(p.gcnArchName, "gfx1031") &&
+        ds_reuse_v_ = gfx103x &&
                       reuse_v && reuse_v[0] == '1' && reuse_v[1] == '\0';
         if (ds_reuse_v_)
-            std::fputs("strata-poly: STRATA_INKLING_DSPARK_REUSE_V=1: reuse drafter attention values on gfx1031\n",
-                       stderr);
+            std::fprintf(stderr, "strata-poly: STRATA_INKLING_DSPARK_REUSE_V=1: reuse drafter attention values on %s\n",
+                         p.gcnArchName);
         // a window's guesses need the short convolutions' state after each of its tokens, which the decode switch's
         // kernels leave (layer_head(), layer_tail())
         if (!decode_) throw std::runtime_error("the DSpark drafter of Inkling-2-Mini needs STRATA_INKLING_DECODE=1");
         const char* group = std::getenv("STRATA_INKLING_DSPARK_TARGET_GROUP");
-        ds_attend_group_ = q8() && kernels::gfx_arch_is(p.gcnArchName, "gfx1031") &&
+        ds_attend_group_ = q8() && gfx103x &&
                            group && group[0] == '1' && group[1] == '\0';
         if (ds_attend_group_)
-            std::fputs("strata-poly: STRATA_INKLING_DSPARK_TARGET_GROUP=1: group long verifier attention rows on gfx1031\n",
-                       stderr);
+            std::fprintf(stderr, "strata-poly: STRATA_INKLING_DSPARK_TARGET_GROUP=1: group long verifier attention rows on %s\n",
+                         p.gcnArchName);
         // its block of 8 rows goes through the scratch that holds a call's rows
         if (opt_.prompt_batch < kDsBlock)
             throw std::runtime_error("the DSpark drafter of Inkling-2-Mini needs --prompt-batch 8 or more");
@@ -752,6 +763,7 @@ void Inkling2::load_layer(int il) {
     b.bias.resize(n_expert_);
     home(*bias).payload(*bias);
     std::memcpy(b.bias.data(), home(*bias).data(*bias), b.bias.size() * sizeof(float));
+    if (gpu_route_) b.bias_dev = part("exp_probs_b.bias", n_expert_);
 
     if (il >= kStart && il < kStart + kCore) {
         const char* streams[4] = {"attn", "k", "v", "mlp"};
@@ -1516,6 +1528,12 @@ void Inkling2::layer_tail(Layer&, int il, int n) {
     conv(fo_, hist, fp(blocks_[il].fconv), nullptr, kWidth, n);
     axpy(fo_, 1.f, r_, n * kWidth, true, st_);
     dbg("l_out", visit_, r_, kWidth);
+}
+
+bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
+    if (!gpu_route_ || n < kStageRows) return false;
+    route_inkling(rl_, fp(blocks_[il].bias_dev), n, expert_scale_, ids, w, st_);
+    return true;
 }
 
 void Inkling2::route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const {

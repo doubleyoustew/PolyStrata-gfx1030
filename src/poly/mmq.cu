@@ -57,9 +57,10 @@ float* fp4_scales(void* xq, int64_t rows, int64_t cols) {
 
 #if STRATA_POLY_HIP_NVFP4
 bool hip_nvfp4_fits(int64_t w_rows, int64_t w_cols, const ggml_cuda_device_info::cuda_device_info& dev) {
-    // gfx1031 in ggml_cuda_info() is RDNA2's base gfx1030 plus one. Limit this experiment to Inkling's
+    // ggml_cuda_info() identifies gfx1030 as RDNA2's base, gfx1031 as base plus one. Limit this path to Inkling's
     // fused gate/up and down shapes; RDNA2 uses wave32 DP4A tiles, with no stream-k.
-    if (dev.cc != GGML_CUDA_CC_RDNA2 + 1 || dev.warp_size != 32 || w_rows != 2304 ||
+    if ((dev.cc != GGML_CUDA_CC_RDNA2 && dev.cc != GGML_CUDA_CC_RDNA2 + 1) ||
+        dev.warp_size != 32 || w_rows != 2304 ||
         (w_cols != 2304 && w_cols != 1152)) return false;
     static const bool asked = [] {
         const char* v = std::getenv("STRATA_HIP_NVFP4_MMQ");
@@ -244,8 +245,9 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
             } else if (use_lean) nvfp4_w4a8_lean(ctx, a, s);
             else nvfp4_w4a8(ctx, a, s);   // Q8_1 activation scales live in xq, not in a.y_scale
             ck("mmq product");
-            static const int logged = std::fputs(
-                "strata-poly: STRATA_HIP_NVFP4_MMQ=1: using NVFP4 W4A8 MMQ on gfx1031\n", stderr);
+            static const int logged = std::fprintf(stderr,
+                "strata-poly: STRATA_HIP_NVFP4_MMQ=1: using NVFP4 W4A8 MMQ on %s\n",
+                dev.cc == GGML_CUDA_CC_RDNA2 ? "gfx1030" : "gfx1031");
             (void) logged;
             return;
         }

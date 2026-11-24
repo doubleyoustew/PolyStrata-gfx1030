@@ -1151,7 +1151,7 @@ __global__ void geglu_rows_kernel(const float* __restrict__ gate_up, float* __re
 constexpr int ROUTE_PER = 16;   // experts a lane: up to 512
 // The kernel takes PER experts a lane, the fewest that hold the model's: a slot past them is a -inf that changes no
 // pick and no sum, and walking all sixteen made a token's routing 3.5 us on an RTX 5090.
-template<int PER>
+template<int PER, bool INKLING = false>
 
 __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows, int gate,
                              float in_scale, const float* __restrict__ bias, const float* __restrict__ escale,
@@ -1225,9 +1225,13 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     }
     if (lane >= n_used) return;
     float v = mine;
-    if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
-    if (escale) v *= escale[my_id];
-    if (w_scale != 0.0f) v *= w_scale;
+    if constexpr (INKLING) {
+        v *= w_scale / (sum + 1.e-20f);
+    } else {
+        if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
+        if (escale) v *= escale[my_id];
+        if (w_scale != 0.0f) v *= w_scale;
+    }
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
 }
@@ -3336,6 +3340,13 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);
     else if (n_expert <= 8 * WARP) launch(route_kernel<8>);
     else launch(route_kernel<ROUTE_PER>);
+}
+
+void route_inkling(const float* logits, const float* bias, int rows, float scale, int32_t* ids, float* w,
+                   void* stream) {
+    if (rows <= 0) return;
+    route_kernel<4, true><<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(
+        logits, 128, 8, rows, 1, 1.f, bias, nullptr, true, scale, ids, w);
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {

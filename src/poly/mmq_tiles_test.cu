@@ -8,6 +8,7 @@
 //
 // usage: poly_mmq_tiles_test   (exit 0: every case agrees; 77: no card)
 #include "mmq.hpp"
+#include "ggml.h"
 
 #include <cuda_runtime.h>
 
@@ -57,7 +58,8 @@ int run_case(const Quant& q, const std::vector<int>& rows, const std::vector<int
     for (size_t i = 0; i < per * n; ++i) w[i] = (uint8_t) rng();
     for (size_t b = 0; b < per * n / q.block; ++b) {   // finite block scales: a half of 2^-3 where each type keeps its d
         uint8_t* p = &w[b * q.block];
-        if (q.type == 11 || q.type == 14) { p[q.block - 2] = 0; p[q.block - 1] = 0x30; }
+        if (q.type == GGML_TYPE_NVFP4) std::fill(p, p + 4, uint8_t(0x30));   // finite UE4M3 scales
+        else if (q.type == 11 || q.type == 14) { p[q.block - 2] = 0; p[q.block - 1] = 0x30; }
         else {
             p[0] = 0; p[1] = 0x30;
             if (q.type == 12 || q.type == 13) { p[2] = 0; p[3] = 0x30; }
@@ -128,6 +130,30 @@ int run_case(const Quant& q, const std::vector<int>& rows, const std::vector<int
                 if (!std::all_of(c, c + out_rows, finite) || !std::all_of(r, r + out_rows, finite) ||
                     (exact ? std::memcmp(c, r, out_rows * 4) != 0 : !std::equal(c, c + out_rows, r, near))) ++bad;
             }
+            if (q.type == GGML_TYPE_NVFP4) {
+                // Independent sampled reference: dequantized weights and double-precision sums.
+                double err = 0, norm = 0;
+                std::vector<float> wr(cols);
+                for (int e = 0; e < n; ++e) {
+                    if (!rows[(size_t) e]) continue;
+                    for (int r : {0, out_rows / 2, out_rows - 1}) {
+                        ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(
+                            w.data() + (size_t) e * per + (size_t) r * (cols / q.qk) * q.block, wr.data(), cols);
+                        for (int t : {0, rows[(size_t) e] / 2, rows[(size_t) e] - 1}) {
+                            const int token = start[(size_t) e] + t;
+                            double ref = 0;
+                            for (int j = 0; j < cols; ++j)
+                                ref += double(wr[(size_t) j]) * x[(size_t) token * cols + j];
+                            const double delta = a[(size_t) token * out_rows + r] - ref;
+                            err += delta * delta;
+                            norm += ref * ref;
+                        }
+                    }
+                }
+                const double relative = std::sqrt(err / std::max(norm, 1e-30));
+                std::printf("NVFP4 %d x %d double-reference relative error %.6g\n", out_rows, cols, relative);
+                if (!std::isfinite(relative) || relative > 0.05) ++bad;
+            }
         }
     }
     for (void* p : {(void*) dw, (void*) dx, (void*) d_iota, (void*) d_gref, (void*) d_gcls, (void*) d_rb, (void*) d_cb, xq,
@@ -196,6 +222,21 @@ int main() {
         failures += bad != 0;
         std::printf("%s actual %s %d x %d fits=%d split_exact=%d differing_rows=%d\n",
                     bad == 0 ? "PASS" : "FAIL", c.q.name, c.rows, c.cols, fits, exact, bad);
+    }
+    // Inkling gate/up and down: uneven and empty expert batches at class boundaries.
+    for (int cols : {2304, 1152}) {
+        if (!Mmq::fits(GGML_TYPE_NVFP4, 2304, cols)) {
+            std::printf("NVFP4 2304 x %d: no tile enabled, skipped\n", cols);
+            continue;
+        }
+        const bool exact = Mmq::split_exact(GGML_TYPE_NVFP4, 2304);
+        const int bad = run_case({"NVFP4", GGML_TYPE_NVFP4, 36, 64},
+                                 {0, 1, 7, 8, 9, 16, 17, 32, 33, 199, 8, 0},
+                                 {8, 16, 32}, exact, rng, 2304, cols);
+        ++cases;
+        failures += bad != 0;
+        std::printf("%s NVFP4 actual 2304 x %d split_exact=%d differing_rows=%d\n",
+                    bad == 0 ? "PASS" : "FAIL", cols, exact, bad);
     }
     if (failures) {
         std::printf("FAIL: %d of %d cases\n", failures, cases);

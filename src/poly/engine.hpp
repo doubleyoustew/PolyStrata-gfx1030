@@ -496,6 +496,8 @@ protected:
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
     /// the state (save_state(), load_state()).  load_extra() gets the position the state is for.
     virtual size_t extra_bytes() const { return 0; }
+    /// Whether trim() may discard cached experts' mapped file pages. Explicit RAM budgets still apply.
+    virtual bool release_expert_pages() const { return true; }
     virtual void load_extra(const uint8_t* src, int64_t pos) { (void) src, (void) pos; }
     /// One card's checkpoint after save_state() selected the card and joined st_. The default saves each layer.
     virtual void save_card_state(uint8_t* dst);
@@ -757,7 +759,7 @@ protected:
     bool head_warps_ = false;  ///< lin(): the output head of one row by native_q6_k_mmvq_warps() (Inkling's decode switch)
     bool situ_q8_ = false;     ///< the cached experts' SiTU and Q8_1 in one launch (Inkling's decode switch)
 #if defined(STRATA_USE_HIP)
-    bool inkling_q4_0_slots_ = false;  ///< opt-in four-row expert MMVQ on gfx1031
+    bool inkling_q4_0_slots_ = false;  ///< opt-in four-row expert MMVQ on gfx1030/gfx1031
 #endif
     bool cols_kernels_ = false;   ///< lin(): Q6_K and Q8_0 for 2 to 8 rows a warp a row, each block read once (a guesser)
     /// per layer: what one use of its experts weighs for the expert cache (the fill and follow()), empty for 1.  A model

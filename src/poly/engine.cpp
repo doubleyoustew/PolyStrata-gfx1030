@@ -1372,7 +1372,8 @@ size_t Engine::trim_card_kv(int64_t end) {
         if (asked && asked[0] == '1' && asked[1] == '\0') {
             cudaDeviceProp prop = {};
             if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
-                std::strncmp(prop.gcnArchName, "gfx1031", 7) == 0 &&
+                (std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 ||
+                 std::strncmp(prop.gcnArchName, "gfx1031", 7) == 0) &&
                 (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':'))
                 batch = cudaMemGetInfo(&free_before, &total_b) == cudaSuccess;
         }
@@ -1394,7 +1395,7 @@ size_t Engine::trim_card_kv(int64_t end) {
             (void) cudaMemGetInfo(&free_after, &total_b);
         }
         static const int logged = std::fputs(
-            "strata-poly: STRATA_INKLING_BATCH_KV_RELEASE=1: batch KV release polling on gfx1031; "
+            "strata-poly: STRATA_INKLING_BATCH_KV_RELEASE=1: batch KV release polling on gfx1030/gfx1031; "
             "at most 100 one-millisecond sleeps\n", stderr);
         (void) logged;
     }
@@ -3515,7 +3516,8 @@ void Engine::trim() {
     };
     std::vector<Held> held;
     const bool answered = std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; });
-    for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
+    const bool release = pool_ || release_expert_pages(); // an explicit/automatic RAM budget still applies
+    for (int il = 0; release && il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
         if (layers_[(size_t) il].moe)
             for (int e = 0; e < n_expert_; ++e)
                 if (layers_[(size_t) il].slot[(size_t) e]) {

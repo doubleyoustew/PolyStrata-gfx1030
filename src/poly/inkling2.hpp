@@ -27,6 +27,7 @@ protected:
     int streams() const override { return 1; }
     size_t recurrent_floats() const override;
     size_t extra_bytes() const override;
+    bool release_expert_pages() const override { return !keep_expert_pages_; }
     void save_card_state(uint8_t* dst) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
@@ -35,6 +36,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const override;
+    bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer&, int, int n) override;
     void moe_add(int n) override;
     void load_drafter() override;
@@ -59,6 +61,7 @@ private:
         Dev knorm, vnorm, kproj, vproj, kconv, vconv, aconv, fconv;
         Dev aquery, fquery, message_query;
         std::vector<float> bias;
+        Dev bias_dev;
         std::array<Control, 4> control;
     };
     /// Split Q8_0 planes (or half values only). Each plane's stride is in bytes.
@@ -72,8 +75,10 @@ private:
     bool loop_layout_ = false;  // inkling2_loop stores physical-layer geometry and per-layer control queries
     bool flash_ = false;    // STRATA_INKLING_FLASH=1 (load_geometry())
     bool decode_ = false;   // STRATA_INKLING_DECODE=1 (load_geometry())
-    bool ds_attend_group_ = false;   // STRATA_INKLING_DSPARK_TARGET_GROUP=1: long verifier attention on gfx1031
-    bool dense_q4_0_ = false;  // STRATA_INKLING_Q4_0_DENSE=1: group one-token Q4_0 projections on gfx1031
+    bool gpu_route_ = false; // STRATA_INKLING_GPU_ROUTE=1; prompt expert selection on the card
+    bool keep_expert_pages_ = false; // STRATA_INKLING_KEEP_EXPERT_PAGES=1; retain mapped experts in trim()
+    bool ds_attend_group_ = false;   // STRATA_INKLING_DSPARK_TARGET_GROUP=1: long verifier attention on gfx1030/gfx1031
+    bool dense_q4_0_ = false;  // STRATA_INKLING_Q4_0_DENSE=1: group one-token Q4_0 projections on gfx1030/gfx1031
     bool norm_q8_ = false;  // STRATA_INKLING_NORM_Q8=1 (load_geometry()): a visit's stream norms and Q8_1 together
     bool moe_tail_ = false; // STRATA_INKLING_TAIL_MOE=1 (load_geometry()): a fused visit's expert sum in the tail
     bool cpu_sum_ = false;  // moe_add() left the CPU experts' sum for layer_tail()
