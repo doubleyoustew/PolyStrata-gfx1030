@@ -116,6 +116,8 @@ struct Options {
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
+    std::string dflash2_model;    ///< native Inkling DFlash2, independent of the DSpark --draft-model
+    bool lookup_epoch = false;    ///< allocate the Inkling E4 verifier without a model drafter
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
@@ -270,6 +272,10 @@ public:
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
+    /// A serial generation step, as distinct from reading the final row of a prompt.
+    void eval_decode(int32_t token);
+    /// Start an admission epoch at the first decoded row, including after prefix reuse or RESTORE.
+    void begin_decode_turn() { epoch_end_ = -1; }
     const float* logits() const { return next_ ? next_->logits() : h_logits_; }
     /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
     /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
@@ -289,8 +295,9 @@ public:
     /// is its calls one by one, through one more call), with how many of how many that is.  False gives the read
     /// up: read() returns false, and what the engine holds from pos() on is spoiled, its recurrent state and a
     /// window layer's rows among it.  The caller goes back to a state saved before (load_state()) or resets.
+    /// For a cold DFlash2 prompt, calls ending at or before `draft_skip_before` do not project the draft's KV.
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
-              const std::function<bool(int, int)>* turn = nullptr);
+              const std::function<bool(int, int)>* turn = nullptr, int64_t draft_skip_before = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
@@ -315,6 +322,19 @@ public:
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     void keep(int n);
+
+    bool uses_dflash2() const { return !opt_.dflash2_model.empty(); }
+    bool uses_lookup_epoch() const { return opt_.lookup_epoch; }
+    bool uses_exact_verifier() const { return uses_dflash2() || uses_lookup_epoch(); }
+    virtual bool dflash2_ready(bool /*full_window*/ = false) const { return false; }
+    virtual bool dflash2_failed() const { return false; }
+    virtual void dflash2_propose(int32_t, int, int32_t*) { throw std::logic_error("no DFlash2 drafter"); }
+    // The anchor has the ordinary W1 placement. Before sampling a later row, advance its real
+    // W1 placement once. If it changed any route's backend, keep the prefix and eval_decode()
+    // that already-emitted row instead; its placement boundary was already executed.
+    int verified_width(int most) const;
+    void verified_window(const int32_t* tokens, int n);
+    bool verify_next(int row);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
@@ -439,6 +459,9 @@ protected:
     /// keep() after a window), at pos() on, and hn_ + n_embd_ still holds their outputs.  Draft_rows() calls it once
     /// it has left hn_'s first row; the guesser may put what it needs of the last of them there instead.
     virtual void drafter_kept(int n) { (void) n; }
+    virtual float* feature_output() { return nullptr; }
+    virtual void features_kept(int) {}
+    virtual void rewind_features(int64_t) {}
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -456,10 +479,27 @@ protected:
     /// The layers' places in state_, and the attention's caches: a row a position.  Only for the layers this
     /// engine runs (runs()).
     virtual void alloc_caches() = 0;
+    // VRAM saved by smaller fixed buffers and by compact mapped rows, respectively.
+    // Until funding is requested the expert cache sizes itself as if these bytes were still in use.
+    virtual size_t kv_headroom_bytes() const { return 0; }
+    virtual size_t kv_fixed_bytes() const { return 0; }   // hot global KV not in a growing map
+    virtual size_t kv_codec_saved_bytes(int64_t) const { return 0; }
     /// What row_bytes(), save_rows() and load_rows() are for the layers this engine runs.
     virtual size_t card_row_bytes() const = 0;
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
+    // DiskSessions can explicitly import the native format into a different live codec. Neither the native
+    // layout nor its identity is changed by enabling a derived index.
+    virtual int card_session_layout() const { return 0; }
+    virtual size_t native_session_state_bytes() const { return card_state_bytes(); }
+    virtual size_t native_session_row_bytes() const { return card_row_bytes(); }
+    virtual size_t session_transfer_scratch() const { return 0; }
+    virtual void import_native_rows(const uint8_t*, int64_t, int64_t, int64_t) {
+        throw std::logic_error("this engine has no native session importer");
+    }
+    virtual void import_native_state(const uint8_t*, int64_t) {
+        throw std::logic_error("this engine has no native session importer");
+    }
     /// The scratch of the architecture's own kernels, a fbuf() each.  Called twice: the first time only counts.
     virtual void assign_scratch() = 0;
     /// The widest input lin() gets, beside the model's width and the FFNs'.
@@ -588,6 +628,7 @@ protected:
     void start_swaps();
     void plan_ahead(Layer& L, int il);
     void run(const int32_t* tokens, int n);
+    void eval_rows(const int32_t* tokens, int n, bool want_logits, bool skip_draft);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -609,7 +650,12 @@ protected:
     void moe_rows(Layer& L, int il, int n);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
     void mind_memory();
-    void follow(int written);
+    struct Swap;
+    void follow(int written, bool layer_join = false);
+    void publish_swap(Swap& s);
+    void join_expert_layer(int il);
+    void decay_recent(int written);
+    void decode_placement(int64_t at, bool layer_join = false);
     void follow_loop();
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
@@ -631,7 +677,7 @@ protected:
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
     void* seq_alloc(size_t bytes, const char* what);
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
-    void cover(int64_t end);
+    void cover(int64_t end, bool admission = false);
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
@@ -731,6 +777,12 @@ protected:
     int n_embd_ = 0, n_layer_ = 0, n_vocab_ = 0;
     int padded_vocab_ = 0;   ///< zero unless the token table and LM head have extra non-token rows
     bool looped_ = false;    ///< the model owns its visit order; reads go through all visits for each chunk
+    bool serial_decode_ = false;   ///< eval_decode(), never a prompt predictor or a verifier window
+    int expert_epoch_ = 0;         ///< Inkling decode: 0 = stock follower, -1 = adaptive, otherwise rows per epoch
+    int64_t epoch_end_ = -1;       ///< first row allowed to trade again; independent of speculative accept length
+    bool expert_layer_join_ = false;   ///< gfx1030/gfx1031 Inkling fixed epochs in full-RAM host mode
+    uint32_t expert_join_layers_ = 0;  ///< layers with deferred arrivals, owned by the engine thread
+    bool exact_window_ = false;    ///< W1-ordered arithmetic and tentative route accounting
     bool prefetch_early_ = false;   ///< Inkling opt-in: enqueue prompt weights before the router's readback
     bool kcopy_ = false;            ///< Inkling opt-in: the prompt router's readback and tables copied by a kernel
     int n_ff_ = 0;            ///< a dense FFN's width, in the architectures that have one
@@ -837,6 +889,10 @@ protected:
     void take_bound(int s);
     void hold(int s);   ///< bind() on this card alone
     size_t other_rows() const;
+    size_t charged_rows() const;
+    size_t placement_free(size_t free, int64_t cover_rows = -1) const;
+    size_t expert_kv_cap_ = 0;   ///< optional combined mapped rows + whole-slot arena limit
+    bool fund_experts_ = false;
     size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled
     int asked_reserve_mib_ = -1; ///< Options::vram_reserve_mib as load() got it
     int reserve_mib_ = 0;        ///< what the cache was sized to leave free
@@ -868,6 +924,11 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
+    int verified_ = 0;           ///< safe prefix of an outstanding exact window (0 for an ordinary window)
+    int counted_routes_ = 0;
+    int64_t prepared_decode_ = -1;
+    std::array<std::vector<size_t>, 8> verify_routes_;
+    void commit_routes(int row);
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
     // has, so each way's time is kept for each window size (pick_way(), took_way()).
@@ -954,7 +1015,6 @@ protected:
     // The cache follows what is written (follow()).  It is filled for the average answer; while one is written,
     // the experts it keeps routing to and the cache lacks are copied over the cached ones it uses least, by a
     // thread and a stream of their own.
-    struct Swap;
     struct Pick {
         int il = -1, e = 0;
         float recent = 0;

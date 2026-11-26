@@ -4,8 +4,10 @@ This fork targets **AMD RDNA2 only**, using HIP and system RAM. Develop, optimiz
 architectures and backends are out of scope. Inherited backends may remain, but do not add compatibility work or
 require builds and tests for them.
 
-The Qwen engine lives in `src/` and `include/`; `strata-poly` (`src/poly/`) runs Inkling-2-Mini and other GGUF models.
-The Qwen engine, installer (`setup.py`), and API server and web app (`serve/`) come from
+The primary focus is developing and optimizing [Inkling 2 Mini](docs/INKLING2.md) inference in `strata-poly` (`src/poly/`).
+Qwen-specific work is deferred and out of scope.
+
+The Qwen engine (`src/` and `include/`), installer (`setup.py`), and API server and web app (`serve/`) come from
 [Strata](https://github.com/Niko1221/Strata).
 
 ## Installing PolyStrata for a user
@@ -19,8 +21,11 @@ offers the same steps as tools.
 
 - During R&D, you may stop the production server at any time, even while people are using it.
 - Run guarded RDNA2 benchmarks with `rdna2-rnd/scripts/run_guarded.py --warn-amdgpu-faults`.
-  An AMDGPU memory/page fault alone, earlier in the boot or during a run, is a warning, not an error or blocker.
-  Continue using the GPU; resets, hangs, timeouts, OOM, failed commands and the free-VRAM limit still stop the run.
+  Continue using the GPU after a memory/page fault alone or a past `ring vcn_dec_0 timeout` (video decode).
+  A fresh timeout, GPU reset or hang, OOM, failed command or free-VRAM limit still stops the run.
+- On the Btrfs profiling host, keep each A/B series in `~/.cache/opencode-tmp/opencode/polystrata-runs/<run>/`.
+  Reuse read-only inputs or copy with `cp --reflink=always`. Keep SAVE outputs independent until validated;
+  once writers and benchmarks stop, run `~/.local/bin/polystrata-dedupe <run>` without sudo.
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
   the [paper](docs/paper/Strata-Paper.pdf).
 - Build the affected HIP target and run the closest relevant checks on RDNA2; report the GPU tested. See

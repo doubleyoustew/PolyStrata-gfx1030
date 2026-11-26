@@ -8,6 +8,8 @@
 #include "conversations.hpp"
 #include "disk_sessions.hpp"
 #include "engine.hpp"
+#include "dflash2/policy.hpp"
+#include "dflash2/runtime.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -33,6 +35,13 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+// The scalar reference must also use separately rounded operations.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__FAST_MATH__) && \
+    (!defined(__FINITE_MATH_ONLY__) || !__FINITE_MATH_ONLY__) && !defined(__FMA__) && !defined(__FMA4__)
+#define STRATA_POLY_HAVE_AVX2_SAMPLE 1
+#include <immintrin.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -103,7 +112,16 @@ public:
         const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
         // Nothing cut (top_k 0 or the whole vocabulary, top_p 1, min_p 0): the draw is over every token, so it needs
         // no order.  A heap of the whole vocabulary took 19.5 ms a token on a Ryzen 7 5700X, this one pass 0.3 ms.
-        if (k == (size_t) n_vocab && s.top_p >= 1.f && s.min_p <= 0.f) return draw_all(logits, n_vocab, s, rng);
+        if (k == (size_t) n_vocab && s.top_p >= 1.f && s.min_p <= 0.f) {
+#if defined(STRATA_POLY_HAVE_AVX2_SAMPLE)
+            static const bool avx2 = [] {
+                const char* value = std::getenv("STRATA_POLY_AVX2_SAMPLE");
+                return value && std::strcmp(value, "1") == 0 && __builtin_cpu_supports("avx2");
+            }();
+            if (avx2) return draw_all<true>(logits, n_vocab, s, rng);
+#endif
+            return draw_all(logits, n_vocab, s, rng);
+        }
 
         // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
         // worst of the k so far, which is the heap's first; most of a vocabulary never does.
@@ -174,11 +192,77 @@ private:
         return p * scale;
     }
 
+    static double finish_run(const float* q, int i, int end, const double (&lane)[4]) {
+        double run = 0.0;
+        for (; i < end; ++i) run += q[i];
+        for (double v : lane) run += v;
+        return run;
+    }
+
+#if defined(STRATA_POLY_HAVE_AVX2_SAMPLE)
+    __attribute__((target("avx2,no-fma")))
+    static float max_avx2(const float* logits, int n) {
+        float mx = -INFINITY;
+        __m256 vmax = _mm256_set1_ps(mx);
+        int i = 0;
+        // MAXPS prefers its second operand on ties and unordered comparisons, as std::max prefers its first.
+        for (; i <= n - 8; i += 8) vmax = _mm256_max_ps(_mm256_loadu_ps(logits + i), vmax);
+        float lane[8];
+        _mm256_storeu_ps(lane, vmax);
+        for (float v : lane) mx = std::max(mx, v);
+        for (; i < n; ++i) mx = std::max(mx, logits[i]);
+        // Lane order is not id order. The only equal floats with different bits are signed zeroes.
+        if (mx == 0.f)
+            for (int j = 0; j < n; ++j)
+                if (logits[j] == 0.f) return logits[j];
+        return mx;
+    }
+
+    __attribute__((target("avx2,no-fma")))
+    static double weight_run_avx2(const float* logits, float* q, int n, float mx, float inv) {
+        const __m256 max_logit = _mm256_set1_ps(mx), inv_temp = _mm256_set1_ps(inv);
+        __m256d sums = _mm256_setzero_pd();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m256 x = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(logits + i), max_logit), inv_temp);
+            const __m256 valid = _mm256_cmp_ps(x, _mm256_set1_ps(-87.f), _CMP_GE_OQ);
+            // The same separately rounded operations as exp_below_0; mask before the float-to-int conversion.
+            const __m256 t = _mm256_mul_ps(_mm256_and_ps(x, valid), _mm256_set1_ps(1.44269504089f));
+            const __m256 bias = _mm256_set1_ps(12582912.f);
+            const __m256 rounded = _mm256_sub_ps(_mm256_add_ps(t, bias), bias);
+            const __m256 f = _mm256_mul_ps(_mm256_sub_ps(t, rounded), _mm256_set1_ps(0.69314718056f));
+            __m256 p = _mm256_set1_ps(1.f / 5040.f);
+            for (float c : {1.f / 720.f, 1.f / 120.f, 1.f / 24.f, 1.f / 6.f, 0.5f, 1.f, 1.f})
+                p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(c));
+            const __m256i bits = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(rounded),
+                                                                   _mm256_set1_epi32(127)), 23);
+            const __m256 weights = _mm256_and_ps(valid, _mm256_mul_ps(p, _mm256_castsi256_ps(bits)));
+            _mm256_storeu_ps(q + i, weights);
+            // Same four double lanes as the scalar path: the first four ids, then the next four, never combined first.
+            sums = _mm256_add_pd(sums, _mm256_cvtps_pd(_mm256_castps256_ps128(weights)));
+            sums = _mm256_add_pd(sums, _mm256_cvtps_pd(_mm256_extractf128_ps(weights, 1)));
+        }
+        for (int j = i; j < n; ++j) q[j] = exp_below_0((logits[j] - mx) * inv);
+        if (i + 4 <= n) {
+            sums = _mm256_add_pd(sums, _mm256_cvtps_pd(_mm_loadu_ps(q + i)));
+            i += 4;
+        }
+        double lane[4];
+        _mm256_storeu_pd(lane, sums);
+        return finish_run(q, i, n, lane);
+    }
+#endif
+
     // A token with probability softmax(logits / temperature): runs of kSumRun weights and their sums, the draw's run
     // by the runs' sums, its token by the sums in id order inside it.
+    template <bool UseAvx2 = false>
     int draw_all(const float* logits, int n_vocab, const Sampling& s, std::mt19937_64& rng) {
         float mx = -INFINITY;
-        for (int i = 0; i < n_vocab; ++i) mx = std::max(mx, logits[i]);
+#if defined(STRATA_POLY_HAVE_AVX2_SAMPLE)
+        if constexpr (UseAvx2) mx = max_avx2(logits, n_vocab);
+        else
+#endif
+            for (int i = 0; i < n_vocab; ++i) mx = std::max(mx, logits[i]);
         const float inv = 1.f / s.temperature;
         // nothing to draw from (every token taken out), or a temperature so small its scale overflows: the most likely
         if (!std::isfinite(mx) || !std::isfinite(inv)) return strata::poly::most_likely(logits, n_vocab);
@@ -188,16 +272,21 @@ private:
         double sum = 0.0;
         for (int at = 0; at < n_vocab; at += kSumRun) {
             const int end = std::min(n_vocab, at + kSumRun);
-            for (int i = at; i < end; ++i) q[i] = exp_below_0((logits[i] - mx) * inv);
-            // in doubles, as the scan below adds them: a run's sum is the mass the scan finds in it.  Four sums the
-            // loop can keep apart: one would wait on each add.
-            double lane[4] = {};
-            int i = at;
-            for (; i + 4 <= end; i += 4)
-                for (int j = 0; j < 4; ++j) lane[j] += q[i + j];
-            double run = 0.0;
-            for (; i < end; ++i) run += q[i];
-            for (double v : lane) run += v;
+            double run;
+#if defined(STRATA_POLY_HAVE_AVX2_SAMPLE)
+            if constexpr (UseAvx2) run = weight_run_avx2(logits + at, q + at, end - at, mx, inv);
+            else
+#endif
+            {
+                for (int i = at; i < end; ++i) q[i] = exp_below_0((logits[i] - mx) * inv);
+                // in doubles, as the scan below adds them: a run's sum is the mass the scan finds in it.  Four sums
+                // the loop can keep apart: one would wait on each add.
+                double lane[4] = {};
+                int i = at;
+                for (; i + 4 <= end; i += 4)
+                    for (int j = 0; j < 4; ++j) lane[j] += q[i + j];
+                run = finish_run(q, i, end, lane);
+            }
             runs_.push_back(run);
             sum += run;
         }
@@ -423,16 +512,18 @@ struct Session {
     // the most tokens of a window whose guesses come from the block one by one (--draft-max: one more than the
     // guesses), and STRATA_DRAFT_LOG's file
     int draft_most = kBlockWindow;
+    int dflash2_most = 4;             // anchor + three guesses, unless --draft-max overrides it
+    double dflash2_budget_ms = 0.;    // positive: choose W1, lookup or DFlash2 under an estimated round budget
     FILE* draft_log = [] {
         const char* p = std::getenv("STRATA_DRAFT_LOG");
         return p && *p ? std::fopen(p, "w") : nullptr;
     }();
 
-    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
+    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup, double budget_ms = 0.)
         : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
-          look(lookup > 0 && most > 1),
-          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most) {}
+          look((!e.uses_dflash2() || budget_ms > 0.) && lookup > 0 && most > 1),
+          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most), dflash2_budget_ms(budget_ms) {}
 
     static CacheOptions with_floor(const CacheFlags& f) {
         CacheOptions o = f.o;
@@ -466,6 +557,14 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
+        static const bool skip_cold_draft = [] {
+            const char* flag = std::getenv("STRATA_DFLASH2_SKIP_COLD");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        // resume() may have reset or rewound the draft. Keep a whole window of new rows and
+        // never discard an already-warm ring. The cutoff belongs to this request's prompt reads.
+        const int64_t draft_skip_before = skip_cold_draft && engine.uses_dflash2() && n - r.resume > dflash2::window &&
+            (r.resume == 0 || !engine.dflash2_ready(true)) ? n - dflash2::window : 0;
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -523,7 +622,7 @@ struct Session {
                     }
                     return true;
                 };
-                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn)) {
+                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn, draft_skip_before)) {
                     kept.rewind();
                     r.finish = "cancel";
                     break;
@@ -553,7 +652,9 @@ struct Session {
         t0 = Clock::now();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
-        if (look) {
+        const bool lookup_epoch = engine.uses_lookup_epoch();
+        const bool use_lookup = look && (!lookup_epoch || !pictures_any);
+        if (use_lookup) {
             repeats.reset();
             repeats.append(history.data(), history.size());
         }
@@ -567,14 +668,18 @@ struct Session {
             on_token(t);
             ++r.produced;
             history.push_back(t);
-            if (look) repeats.append(t);
+            if (use_lookup) repeats.append(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
             return false;
         };
         if (max_new > 0) {
+            engine.begin_decode_turn();
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+            dflash2::Policy df_policy(dflash2_budget_ms);
+            using DFSource = dflash2::Policy::Source;
+            int df_serial = 0, df_draft = 0, df_lookup = 0, df_replay = 0, lookup_w4 = 0;
             const bool dspark = engine.uses_dspark();
             const int block_window = engine.guesses_at_once() ? most : draft_most;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
@@ -582,6 +687,67 @@ struct Session {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const int64_t ctx_left = engine.max_context() - engine.pos();
+                if (engine.uses_exact_verifier()) {
+                    const int desired = (int) std::min<int64_t>(dflash2_most, max_new - r.produced);
+                    const bool ready = !lookup_epoch && desired > 1 && engine.dflash2_ready();
+                    const bool adaptive = dflash2_budget_ms > 0.;
+                    const int capacity = (ready || use_lookup) ? engine.verified_width(desired) - 1 : 0;
+                    const int lookup_k = use_lookup && capacity > 0 ? repeats.propose(capacity, w + 1) : 0;
+                    const int match = lookup_k ? repeats.last_match() : 0;
+                    dflash2::Policy::Pick use;
+                    if (lookup_epoch) {
+                        // Verify three known suffix tokens when all fit; otherwise try just one. No model ask.
+                        if (match >= 6) use = {DFSource::Lookup, lookup_k == 3 ? 3 : 1};
+                    } else if (adaptive) use = df_policy.choose(capacity, lookup_k, match, ready);
+                    else use = {capacity ? DFSource::DFlash2 : DFSource::W1, capacity};
+                    if (!use.k) {
+                        engine.eval_decode(t);
+                        kept.read(&t, 1);
+                        t = pick(engine.logits());
+                        if (adaptive) df_policy.observe(use, 0, 0, 0, 0., ms_since(round));
+                        ++df_serial;
+                        continue;
+                    }
+                    const int width = 1 + use.k;
+                    w[0] = t;
+                    double proposal_ms = 0.;
+                    if (use.source == DFSource::DFlash2) {
+                        const auto began = Clock::now();
+                        engine.dflash2_propose(t, use.k, w + 1);
+                        proposal_ms = ms_since(began);
+                        ++df_draft;
+                    } else {
+                        ++df_lookup;
+                        if (lookup_epoch && width == 4) ++lookup_w4;
+                    }
+                    engine.verified_window(w, width);
+                    int fed = 1;
+                    bool more = true;
+                    bool replay = false;
+                    t = pick(engine.logits_of(0));
+                    while (fed < width && t == w[fed] && (more = show(t))) {
+                        if (!engine.verify_next(fed)) {
+                            replay = true;
+                            break;
+                        }
+                        t = pick(engine.logits_of(fed++));
+                    }
+                    engine.keep(fed);
+                    kept.read(w, fed);
+                    const int accepted = fed - 1 + (!more || replay);
+                    const int compared = accepted + (more && !replay && fed < width);
+                    r.guessed += use.k;
+                    r.guessed_right += accepted;
+                    if (replay) {
+                        ++df_replay;
+                        engine.eval_decode(t);
+                        kept.read(&t, 1);
+                        t = pick(engine.logits());
+                    }
+                    if (adaptive) df_policy.observe(use, accepted, compared, match, proposal_ms, ms_since(round) - proposal_ms);
+                    if (!more) break;
+                    continue;
+                }
                 // There are still max_new - produced picks to make after t.  If all guesses match, the last
                 // pick is shown without feeding it, so verifying more rows cannot save a call.
                 const int width = dspark ? (int) std::min<int64_t>({most, ctx_left, max_new - r.produced})
@@ -628,7 +794,7 @@ struct Session {
                     use = policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
-                    engine.eval(&t, 1, true);
+                    engine.eval_decode(t);
                     kept.read(&t, 1);
                     t = pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
@@ -650,6 +816,12 @@ struct Session {
                 policy.observe(use.lookup, use.t, right, match, count(use.t, right + 1));
                 if (!more) break;
             }
+            if (engine.uses_dflash2())
+                std::fprintf(stderr, "strata-poly: DFlash2 rounds W1=%d lookup=%d draft=%d placement_replays=%d\n",
+                             df_serial, df_lookup, df_draft, df_replay);
+            if (lookup_epoch)
+                std::fprintf(stderr, "strata-poly: lookup-epoch rounds W1=%d W2=%d W4=%d placement_replays=%d\n",
+                             df_serial, df_lookup - lookup_w4, lookup_w4, df_replay);
         }
         r.decode_ms = ms_since(t0);
         return r;
@@ -1027,6 +1199,12 @@ int serve(Session& ss, bool want_disk_sessions) {
             }
         } catch (const std::exception& e) {
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+            if (engine.dflash2_failed()) {
+                std::fprintf(stderr, "strata-poly: DFlash2 device work failed: %s\n", e.what());
+                std::puts("FATAL DFlash2 state may have changed; restart the worker");
+                std::fflush(stdout);
+                return 1;
+            }
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
             try { engine.reset(); } catch (const std::exception&) {}
@@ -1161,7 +1339,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         int32_t t = read(p);
         for (long long n = 0; n < max_new; ++n) {
             want[(size_t) j].push_back(t);
-            engine.eval(&t, 1, true);
+            engine.eval_decode(t);
             t = (int32_t) strata::poly::most_likely(engine.logits(), engine.n_vocab());
         }
     }
@@ -1270,12 +1448,16 @@ void usage() {
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
+                 "  --lookup-epoch         use the gfx1030/gfx1031 Inkling E4 exact verifier with --no-draft and --lookup 0 or 6\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file); for\n"
                  "                         Inkling-2-Mini, its DSpark drafter (needs STRATA_INKLING_DECODE=1)\n"
+                 "  --dflash2-model FILE   opt-in native Inkling DFlash2 GGUF (dense Q8_0 KV on gfx1030/gfx1031)\n"
                  "  --draft-max N          budget for guesses made one by one (default 3); the policy may use fewer\n"
                  "                         with DSpark, 0 keeps its session state but does not ask for guesses\n"
+                 "                         with DFlash2, sets the block's guess count (default 3, 0 = loaded W1)\n"
+                 "  --dflash2-budget-ms N  adapt W1/lookup/DFlash2 widths to a round cost estimate (not a deadline)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
@@ -1379,6 +1561,7 @@ int main(int argc, char** argv) {
     bool want_serve = false, want_disk_sessions = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0, draft_max = -1;
+    double dflash2_budget_ms = 0.;
     std::string images;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -1429,6 +1612,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
+        else if (a == "--lookup-epoch") o.lookup_epoch = true;
         else if (a == "--draft-max") {
             const std::string_view v = val();
             const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), draft_max);
@@ -1439,6 +1623,16 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
+        else if (a == "--dflash2-model") o.dflash2_model = val();
+        else if (a == "--dflash2-budget-ms") {
+            const char* start = val();
+            char* end = nullptr;
+            dflash2_budget_ms = std::strtod(start, &end);
+            if (end == start || *end || !std::isfinite(dflash2_budget_ms) || dflash2_budget_ms <= 0.) {
+                std::fputs("strata-poly: --dflash2-budget-ms needs positive finite milliseconds\n", stderr);
+                return 2;
+            }
+        }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -1495,6 +1689,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+    if (!o.dflash2_model.empty() && (!o.draft || !o.draft_model.empty())) {
+        std::fputs("strata-poly: --dflash2-model cannot be combined with --no-draft or --draft-model\n", stderr);
+        return 2;
+    }
+    if (dflash2_budget_ms > 0. && o.dflash2_model.empty()) {
+        std::fputs("strata-poly: --dflash2-budget-ms requires --dflash2-model\n", stderr);
+        return 2;
+    }
+    if (o.lookup_epoch && (o.draft || !o.draft_model.empty() || !o.dflash2_model.empty() || draft_max >= 0 ||
+                           (lookup != 0 && lookup != 6))) {
+        std::fputs("strata-poly: --lookup-epoch requires --no-draft and --lookup 0 or 6\n", stderr);
+        return 2;
+    }
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     if (check > 0) o.kv_grow = false;
@@ -1562,9 +1769,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
-        Session ss(engine, eos, cache, lookup);
+        Session ss(engine, eos, cache, lookup, dflash2_budget_ms);
         if (draft_max > 0 || (engine.uses_dspark() && draft_max == 0))
             ss.draft_most = 1 + std::min(draft_max, strata::spec::DraftPolicy::kMaxT - 1);
+        if (draft_max >= 0) ss.dflash2_most = 1 + std::min(draft_max, strata::spec::DraftPolicy::kMaxT - 1);
         int rc = 0;
         if (want_serve) {
             rc = serve(ss, want_disk_sessions);
