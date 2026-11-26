@@ -232,7 +232,7 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
             if (tail && tail_try(a, s)) {
                 ck("mmq NVFP4 tail product");
                 static const int logged_tail = std::fputs(
-                    "strata-poly: STRATA_HIP_NVFP4_TAIL=1: NVFP4 down skips the padded K128 half on gfx1031\n", stderr);
+                    "strata-poly: STRATA_HIP_NVFP4_TAIL=1: NVFP4 down skips the padded K128 half on gfx1030/gfx1031\n", stderr);
                 (void) logged_tail;
                 return;
             }

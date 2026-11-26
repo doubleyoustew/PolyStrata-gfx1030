@@ -164,8 +164,8 @@ def serial(out, release, probe):
     (out/'inkling2.hpp').write_bytes((probe/'inkling2.hpp').read_bytes())
     cmds = ninja_commands(release)
     link, = (c[2:-2] for c in cmds if '--hip-link' in c and 'strata-poly' in c and c[:2] == [':','&&'] and c[-2:] == ['&&',':'])
-    if '--offload-arch=gfx1031' not in link:
-        raise ValueError('expected gfx1031 Release HIP objects')
+    if not any(f'--offload-arch={arch}' in link for arch in ('gfx1030', 'gfx1031')):
+        raise ValueError('expected gfx1030/gfx1031 Release HIP objects')
     for name, body in units.items():
         obj, original = compile_one(out, release, cmds, name, body)
         link[link.index(original)] = str(obj)

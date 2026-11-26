@@ -303,7 +303,9 @@ template<class T> struct Device {
 std::array<Stages<Q81>, 2> hip_stages(Model& m) {
     hipDeviceProp_t props{};
     ck(hipGetDeviceProperties(&props, 0));
-    require(std::string(props.gcnArchName).substr(0, 7) == "gfx1031", "only gfx1031 has this production slot path");
+    require(std::string(props.gcnArchName).substr(0, 7) == "gfx1030" ||
+            std::string(props.gcnArchName).substr(0, 7) == "gfx1031",
+            "only gfx1030/gfx1031 have this production slot path");
     std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
     Stream stream;
     const auto st = stream.s;

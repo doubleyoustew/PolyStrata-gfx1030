@@ -52,8 +52,8 @@ def build(folder, out):
     lines = subprocess.check_output(['ninja', '-t', 'commands', 'strata-poly'], cwd=folder, text=True).splitlines()
     cmd, = (shlex.split(line) for line in lines if line.endswith(' -c ' + str(src)))
     link, = (shlex.split(line)[2:-2] for line in lines if ' --hip-link ' in line and ' -o strata-poly ' in line)
-    if '--offload-arch=gfx1031' not in link or '-DNDEBUG' not in cmd:
-        raise ValueError('need an existing Release gfx1031 HIP build')
+    if not any(f'--offload-arch={arch}' in link for arch in ('gfx1030', 'gfx1031')) or '-DNDEBUG' not in cmd:
+        raise ValueError('need an existing Release gfx1030/gfx1031 HIP build')
     source = src.read_text()
     generated = out / src.name
     generated.write_text(instrument(source))

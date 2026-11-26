@@ -148,14 +148,15 @@ bool run(const Case& c, float* scores, float* partial, int tiles, bool timed) {
         diff = std::max(diff, (double) std::fabs(hp[i] - hf[i]));
     }
     const double relative = diff / std::max(top, 1e-30);
-    static const bool half = [] {   // as attend_flash() decides it: both switches, on gfx1031
+    static const bool half = [] {   // as attend_flash() decides it: both switches, on gfx1030/gfx1031
         const char* v = std::getenv("STRATA_INKLING_FLASH_H2");
         const char* l = std::getenv("STRATA_INKLING_LANE_PROB");
         cudaDeviceProp prop{};
         int device = 0;
-        const bool gfx1031 = cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-                             std::string(prop.gcnArchName).rfind("gfx1031", 0) == 0;
-        return v && std::string(v) == "1" && l && std::string(l) == "1" && gfx1031;
+        const bool gfx103x = cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                            (std::string(prop.gcnArchName).rfind("gfx1030", 0) == 0 ||
+                             std::string(prop.gcnArchName).rfind("gfx1031", 0) == 0);
+        return v && std::string(v) == "1" && l && std::string(l) == "1" && gfx103x;
     }();
     const double limit = half && !c.dec && a.k.scales ? 1e-3 : 1e-4;
     bool ok = finite && relative <= limit;

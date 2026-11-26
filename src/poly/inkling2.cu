@@ -560,14 +560,6 @@ void Inkling2::load_geometry() {
                    stderr);
     const char* decode = std::getenv("STRATA_INKLING_DECODE");
     decode_ = decode && decode[0] == '1' && decode[1] == '\0';
-    const char* gpu_route = std::getenv("STRATA_INKLING_GPU_ROUTE");
-    gpu_route_ = gpu_route && gpu_route[0] == '1' && gpu_route[1] == '\0';
-    if (gpu_route_)
-        std::fputs("strata-poly: STRATA_INKLING_GPU_ROUTE=1: prefill expert selection on the card\n", stderr);
-    const char* keep = std::getenv("STRATA_INKLING_KEEP_EXPERT_PAGES");
-    keep_expert_pages_ = keep && keep[0] == '1' && keep[1] == '\0';
-    if (keep_expert_pages_)
-        std::fputs("strata-poly: STRATA_INKLING_KEEP_EXPERT_PAGES=1: retain mapped experts between requests\n", stderr);
     wave_gemv_ = head_warps_ = situ_q8_ = decode_;
     // A miss in a once-visited layer (0-5, 18-23) stalls the card: the CPU's experts there are 2-3 a visit and the
     // card waited 200-340 us a visit for them, against 5-70 us in the core visits, whose card experts hide one or two.
@@ -864,7 +856,6 @@ void Inkling2::load_layer(int il) {
     b.bias.resize(n_expert_);
     home(*bias).payload(*bias);
     std::memcpy(b.bias.data(), home(*bias).data(*bias), b.bias.size() * sizeof(float));
-    if (gpu_route_) b.bias_dev = part("exp_probs_b.bias", n_expert_);
 
     if (il >= kStart && il < kStart + kCore) {
         const char* streams[4] = {"attn", "k", "v", "mlp"};
@@ -2027,12 +2018,6 @@ void Inkling2::layer_tail(Layer&, int il, int n) {
     conv(fo_, hist, fp(blocks_[il].fconv), nullptr, kWidth, n);
     axpy(fo_, 1.f, r_, n * kWidth, true, st_);
     dbg("l_out", visit_, r_, kWidth);
-}
-
-bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
-    if (!gpu_route_ || n < kStageRows) return false;
-    route_inkling(rl_, fp(blocks_[il].bias_dev), n, expert_scale_, ids, w, st_);
-    return true;
 }
 
 void Inkling2::route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const {

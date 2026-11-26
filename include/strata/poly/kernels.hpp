@@ -238,10 +238,6 @@ void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, 
 /// Throws std::invalid_argument past 512 experts.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
-/// Inkling's 128 sigmoid scores and biased top eight (lower ID wins ties). Unbiased weights are multiplied by
-/// scale / (selected sum + 1e-20), without the generic normalization floor. Prompt batches only.
-void route_inkling(const float* logits, const float* bias, int rows, float scale, int32_t* ids, float* w,
-                   void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);

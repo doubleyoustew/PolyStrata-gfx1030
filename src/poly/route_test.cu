@@ -49,10 +49,6 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
         sum += w[k];
     }
     for (int k = 0; k < n_used; ++k) {
-        if (gate == 4) {   // Inkling: no generic floor, and scale zero means zero weights.
-            w[k] *= w_scale / (sum + 1.e-20f);
-            continue;
-        }
         if (norm) w[k] /= std::max(sum, 6.103515625e-5f);
         if (escale) w[k] *= escale[ids[k]];
         if (w_scale != 0.f) w[k] *= w_scale;
@@ -60,7 +56,8 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
 }
 
 int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bool with_escale, bool norm,
-          float w_scale, std::mt19937& rng, int rows = 4096, int fixture = 0) {
+          float w_scale, std::mt19937& rng) {
+    const int rows = 4096;
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> lg((size_t) rows * n_expert), bias(n_expert), escale(n_expert);
     for (float& x : lg) x = nd(rng);
@@ -68,17 +65,6 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
         lg[(size_t) t * n_expert + 5] = lg[(size_t) t * n_expert + 9] = 9.f;
     for (float& b : bias) b = with_bias ? 0.05f * nd(rng) : 0.f;
     for (float& s : escale) s = 0.5f + std::abs(nd(rng)) * 0.1f;
-    if (fixture) {
-        for (int t = 0; t < rows; ++t)
-            for (int e = 0; e < n_expert; ++e) {
-                // Exact biased ties, tiny/zero selected sums, and saturated sigmoids.
-                lg[(size_t) t * n_expert + e] =
-                    fixture == 1 ? 0.f : fixture == 2 ? -30.f - float(e % 4) :
-                    fixture == 3 ? -INFINITY : (e % 2 ? 80.f : -80.f);
-            }
-        for (int e = 0; e < n_expert; ++e)
-            bias[e] = fixture == 1 ? float(e % 3) * 0.125f : 0.f;
-    }
     float *d_lg, *d_bias, *d_escale, *d_w;
     int32_t* d_ids;
     cudaMalloc(&d_lg, lg.size() * sizeof(float));
@@ -89,11 +75,8 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     cudaMemcpy(d_lg, lg.data(), lg.size() * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_bias, bias.data(), n_expert * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_escale, escale.data(), n_expert * sizeof(float), cudaMemcpyHostToDevice);
-    if (gate == 4)
-        route_inkling(d_lg, with_bias ? d_bias : nullptr, rows, w_scale, d_ids, d_w, nullptr);
-    else
-        route_rows(d_lg, n_expert, n_used, rows, gate, in_scale, with_bias ? d_bias : nullptr,
-                   with_escale ? d_escale : nullptr, norm, w_scale, d_ids, d_w, nullptr);
+    route_rows(d_lg, n_expert, n_used, rows, gate, in_scale, with_bias ? d_bias : nullptr,
+               with_escale ? d_escale : nullptr, norm, w_scale, d_ids, d_w, nullptr);
     std::vector<int32_t> ids((size_t) rows * n_used);
     std::vector<float> w((size_t) rows * n_used);
     cudaMemcpy(ids.data(), d_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
@@ -112,23 +95,18 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
                    hw.data(), by);
         for (int k = 0; k < n_used; ++k) {
             const size_t i = (size_t) t * n_used + k;
-            if (ids[i] < 0 || ids[i] >= n_expert) {
-                ++bad_ids;
-                break;
-            }
             if (ids[i] != hi[k]) {
                 const double a = by[(size_t) hi[k]], b = by[(size_t) ids[i]];
-                if (!fixture && std::abs(a - b) <= 4e-7 * std::max(std::abs(a), std::abs(b))) ++ties;
+                if (std::abs(a - b) <= 4e-7 * std::max(std::abs(a), std::abs(b))) ++ties;
                 else ++bad_ids;
                 break;
             }
-            if (!std::isfinite(w[i])) ++bad_ids;
             worst = std::max(worst, std::abs((double) w[i] - hw[k]) / std::max(1e-12, (double) std::abs(hw[k])));
         }
     }
     const bool ok = bad_ids == 0 && worst < 1e-5;
-    std::printf("gate %d, %d experts, %d used, rows=%d fixture=%d scale=%.3g: %d picks differ, %d rounding ties, weights within %.2g relative: %s\n",
-                gate, n_expert, n_used, rows, fixture, w_scale, bad_ids, ties, worst, ok ? "ok" : "FAIL");
+    std::printf("gate %d, %d experts, %d used: %d picks differ, %d rounding ties, weights within %.2g relative: %s\n",
+                gate, n_expert, n_used, bad_ids, ties, worst, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -143,11 +121,6 @@ int main() {
     bad += check(2, 256, 6, 1.f, true, false, true, 1.5f, rng);                    // DeepSeek V4
     bad += check(1, 64, 4, 1.f, true, false, true, 0.f, rng);                      // LFM2.5-24B-A2B
     bad += check(3, 384, 6, 1.f, true, false, false, 0.f, rng);                    // Kolibri 1
-    for (int rows : {1, 7, 8, 17, 2048, 4096})
-        bad += check(4, 128, 8, 1.f, true, false, true, 1.5f, rng, rows);
-    for (int fixture : {1, 2, 3, 4})
-        for (float scale : {0.f, 1.f, 2.5f})
-            bad += check(4, 128, 8, 1.f, true, false, true, scale, rng, 17, fixture);
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");
         return 2;

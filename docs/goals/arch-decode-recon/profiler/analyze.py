@@ -275,8 +275,8 @@ def inspect(kernel_path, copy_path, hip_path, agent_path, steps):
         with agent_path.open(newline="") as f:
             gpu = next((r for r in csv.DictReader(f) if r.get("Agent_Type") == "GPU" and
                         (agent == f"Agent {r.get('Node_Id')}" or agent == r.get("Node_Id"))), None)
-        if not gpu or gpu.get("Name") != "gfx1031":
-            raise ValueError(f"expected traced agent {agent!r} to be gfx1031: {gpu}")
+        if not gpu or gpu.get("Name") not in ("gfx1030", "gfx1031"):
+            raise ValueError(f"expected traced agent {agent!r} to be gfx1030/gfx1031: {gpu}")
     copies = [e for e in read_events(copy_path, "copy") if agent in {e.src, e.dst}]
     for e in copies:
         e.category = "copy_" + copy_direction(e.name)

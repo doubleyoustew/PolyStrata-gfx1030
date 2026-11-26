@@ -37,8 +37,9 @@ void select_device() {
 void check_arch() {
     hipDeviceProp_t props{};
     hip_check(hipGetDeviceProperties(&props, 0), "hipGetDeviceProperties(0)");
-    if (std::string(props.gcnArchName).substr(0, 7) != "gfx1031" || props.warpSize != 32)
-        throw std::runtime_error(std::string("gfx1031 wave32 required, got ") + props.gcnArchName);
+    if ((std::string(props.gcnArchName).substr(0, 7) != "gfx1030" &&
+         std::string(props.gcnArchName).substr(0, 7) != "gfx1031") || props.warpSize != 32)
+        throw std::runtime_error(std::string("gfx1030/gfx1031 wave32 required, got ") + props.gcnArchName);
 }
 
 void check_model(const GgufFile& draft, const GgufFile& target) {

@@ -58,8 +58,8 @@ def main():
     cache = (build / 'CMakeCache.txt').read_text().splitlines()
     if ('CMAKE_BUILD_TYPE:STRING=Release' not in cache or
             f'CMAKE_HOME_DIRECTORY:INTERNAL={work}' not in cache or
-            not any(v.startswith('CMAKE_HIP_ARCHITECTURES:') and v.endswith('=gfx1031') for v in cache)):
-        p.error('need a Release gfx1031 build configured against the given CP-02 worktree')
+            not any(v.startswith('CMAKE_HIP_ARCHITECTURES:') and v.endswith(('=gfx1030', '=gfx1031')) for v in cache)):
+        p.error('need a Release gfx1030/gfx1031 build configured against the given CP-02 worktree')
     subprocess.run(['git', 'apply', '--check', str(hook)], cwd=work, check=True)
     source = work / 'src/poly/inkling2.cu'
     original = build / 'strata-poly'
@@ -71,7 +71,7 @@ def main():
     while Path(cc[0]).name == 'ccache':
         cc.pop(0)
     cc = cc[:cc.index('-MD')]
-    assert '--offload-arch=gfx1031' in cc
+    assert '--offload-arch=gfx1030' in cc or '--offload-arch=gfx1031' in cc
     assert link[:2] == [':', '&&'] and link[-2:] == ['&&', ':']
     link = link[2:-2]
     try:

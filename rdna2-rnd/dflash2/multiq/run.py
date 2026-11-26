@@ -25,8 +25,8 @@ def build(directory, out):
         i = cmd.index(opt)
         del cmd[i:i + 2]
     cmd.remove('-MD')
-    if '--offload-arch=gfx1031' not in cmd or '-O3' not in cmd:
-        raise ValueError('expected an existing gfx1031 Release build')
+    if not any(f'--offload-arch={arch}' in cmd for arch in ('gfx1030', 'gfx1031')) or '-O3' not in cmd:
+        raise ValueError('expected an existing gfx1030/gfx1031 Release build')
     cmd[-1] = str(HERE / 'bench.cu')
     cmd[cmd.index('-o') + 1] = str(out / 'bench.o')
     link = commands[-1][2:-2]  # omit Ninja's shell wrappers : && / && :

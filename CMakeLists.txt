@@ -2160,7 +2160,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
       target_sources(poly_draft_race_test PRIVATE src/poly/inkling_v4_refit.cpp)
       set_property(SOURCE src/poly/inkling2.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_V4_REFIT_HOST=1)
     endif()
-    if("gfx1031" IN_LIST STRATA_HIP_ARCH_LIST)
+    if("gfx1030" IN_LIST STRATA_HIP_ARCH_LIST OR "gfx1031" IN_LIST STRATA_HIP_ARCH_LIST)
       # Experiment only: explicitly build this separate CLI, never part of a timing/release build.
       get_target_property(_inkling_nll_sources strata-poly SOURCES)
       get_target_property(_inkling_nll_includes strata-poly INCLUDE_DIRECTORIES)

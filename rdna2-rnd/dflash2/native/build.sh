@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reuse the archives and ROCm installation of an existing PolyStrata gfx1031 HIP build.
+# Reuse the archives and ROCm installation of an existing PolyStrata gfx1030/gfx1031 HIP build.
 set -euo pipefail
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$src/../../.." && pwd)
@@ -11,8 +11,9 @@ tmp=$(mktemp -d -- "$out/.dflash2-build.XXXXXX")
 trap 'rm -f -- "$tmp/libstrata-dflash2.so" "$tmp/dflash2-replay"; rmdir -- "$tmp"' EXIT
 
 cache() { sed -n "s/^$1:[^=]*=//p" "$build/CMakeCache.txt"; }
-if [[ $(cache STRATA_ENABLE_HIP) != ON || $(cache CMAKE_HIP_ARCHITECTURES) != gfx1031 ]]; then
-    echo 'Expected a PolyStrata HIP build for gfx1031.' >&2
+arch=$(cache CMAKE_HIP_ARCHITECTURES)
+if [[ $(cache STRATA_ENABLE_HIP) != ON || ( $arch != gfx1030 && $arch != gfx1031 ) ]]; then
+    echo 'Expected a PolyStrata HIP build for gfx1030/gfx1031.' >&2
     exit 1
 fi
 hipc=$(cache CMAKE_HIP_COMPILER)
@@ -24,7 +25,7 @@ common=(-std=c++20 -O3 -DNDEBUG -I"$repo/include" -isystem "$rocm/include"
         -I"$ggml/ggml/include" -L"$rocm/lib" -L"$rocm/lib64"
         -Wl,-rpath,"$rocm/lib" -Wl,-rpath,"$rocm/lib64")
 
-"$hipc" "${common[@]}" "${hip_flags[@]}" --offload-arch=gfx1031 -fPIC -shared --hip-link \
+"$hipc" "${common[@]}" "${hip_flags[@]}" "--offload-arch=$arch" -fPIC -shared --hip-link \
     -Wl,--exclude-libs,ALL -Wl,-z,defs \
     -Wl,-soname,libstrata-dflash2.so "$src/runtime.hip" "$build/libstrata_kernels.a" \
     "$build/libstrata_core.a" "$build/ggml/src/libggml-base.a" \

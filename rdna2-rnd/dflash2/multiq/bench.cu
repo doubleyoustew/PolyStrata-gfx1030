@@ -245,7 +245,8 @@ void timings(const Data& in, Result& out, int pos, int rows, int samples, hipStr
 int bench(int samples) {
     hipDeviceProp_t gpu{};
     hip_check(hipGetDeviceProperties(&gpu, 0));
-    if (std::string(gpu.gcnArchName).rfind("gfx1031", 0) != 0) throw std::runtime_error("gfx1031 required");
+    if (std::string(gpu.gcnArchName).rfind("gfx1030", 0) != 0 &&
+        std::string(gpu.gcnArchName).rfind("gfx1031", 0) != 0) throw std::runtime_error("gfx1030/gfx1031 required");
     std::printf("device=%s %s wave=%d samples=%d\n", gpu.name, gpu.gcnArchName, gpu.warpSize, samples);
     int runtime = 0;
     hip_check(hipRuntimeGetVersion(&runtime));

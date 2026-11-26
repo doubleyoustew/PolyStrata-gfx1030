@@ -756,54 +756,6 @@ read at 48.5 tok/s with the switch off and 159.3 with it on at `--prompt-batch 2
 These are same-host single-run measurements. Growing KV leaves more experts resident on short prefixes than
 `--kv-whole`, but that advantage shrinks as live context grows.
 
-### gfx1030 fork allowances
-
-This fork also admits gfx1030 for the following gfx1031 paths. They remain off
-by default; allowing a flag does not enable it in a service configuration:
-
-- `STRATA_HIP_NVFP4_MMQ=1`, including its existing `STRATA_HIP_NVFP4_LEAN=1`
-  and `STRATA_HIP_NVFP4_SCALE_BITS=1` variants.
-- `STRATA_INKLING_LANE_PROB=1` and `STRATA_INKLING_BATCH_KV_RELEASE=1`.
-- `STRATA_HIP_NVFP4_SLOT_SELECT=1` for eligible NVFP4 decode slots.
-- `STRATA_INKLING_Q4_0_SLOTS=1` and `STRATA_INKLING_Q4_0_DENSE=1` with
-  `STRATA_INKLING_DECODE=1`, for matching Q4_0 tensors only.
-- `STRATA_INKLING_DSPARK_REUSE_V=1` with the native DSpark drafter.
-- `STRATA_INKLING_DSPARK_TARGET_GROUP=1` with that drafter and Q8_0 KV.
-  The existing 32K full-context threshold and two-to-four-row limit still apply.
-
-The shape, format, launch and memory checks are unchanged. FLASH_LEAN,
-FLASH_H2, SMALL_GEMM_2X2 and NVFP4_TAIL retain their gfx1031 restrictions.
-The gfx1031 measurements below are not gfx1030 performance claims. The five
-new decode/DSpark allowances are build-checked, not yet runtime-qualified on
-gfx1030; no new token-parity or speed result is claimed for them.
-
-Two additional Inkling flags are opt-in: `STRATA_INKLING_GPU_ROUTE=1` routes
-prompt batches on the GPU, keeping host routing for short calls; and
-`STRATA_INKLING_KEEP_EXPERT_PAGES=1` retains mapped expert pages during
-request-end trimming unless a RAM pool requires budget enforcement.
-The initial gfx1030 port passed routing, MMQ and attention checks on an RX 6800.
-Six old/new short and 2K greedy comparisons, with and without DSpark, matched
-all 64 generated IDs and top-five probability prints. A separate GPU/host
-routing comparison matched IDs but differed in probability prints and cache
-capacity; it does not establish bitwise router equivalence.
-
-The November 26 upstream merge through `831e5ea5` also admits gfx1030 for:
-
-- `STRATA_INKLING_SUFFIX_H2=1`, including the compact suffix reader's device
-  check. It still requires V4 backing and eligible wide global calls.
-- `STRATA_EXPERT_LAYER_JOIN=1` with fixed expert epochs and GPU expert caching.
-- `--dflash2-model`, in both the Inkling loader and native runtime. Device 0,
-  wave32, dense Q8_0 KV, model layout and decode requirements remain.
-- `--lookup-epoch`, retaining the full-host expert, E4, compact-SWA and
-  single-worker requirements.
-
-The K256 attention fixture also runs on gfx1030 rather than skipping it.
-These merge-time allowances have only been source-reviewed; the merged engine
-has not been built or runtime-qualified on gfx1030. No service flags or defaults
-were changed. The earlier checks above do not validate this new source revision.
-
-### Upstream opt-in measurements
-
 `STRATA_INKLING_PREFETCH=1` (opt-in) queues a prompt batch's expert uploads before the router's readback, rather
 than after it. On the RX 6700 XT / Ryzen 7 5700X, TheRock HIP 7.13, Inkling-2-Mini-UD-IQ4_XS, batch 2048 and
 Q8_0 KV growing at a 200,000-token capacity, four starts in A/B/B/A order (an 8K warmup, then fresh 2K/8K/16K

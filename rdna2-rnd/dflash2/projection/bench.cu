@@ -30,7 +30,8 @@ int main(int argc,char** argv) try {
     if (!f.seekg(std::stoull(argv[2])).read(data.data(),bytes) || !fx.read(reinterpret_cast<char*>(x.data()),x.size()*4))
         throw std::runtime_error("short input");
     hipDeviceProp_t prop{}; ck(hipGetDeviceProperties(&prop,0));
-    if(std::string(prop.gcnArchName).find("gfx1031")!=0 || prop.warpSize!=32) throw std::runtime_error("gfx1031 only");
+    if((std::string(prop.gcnArchName).find("gfx1030")!=0 &&
+        std::string(prop.gcnArchName).find("gfx1031")!=0) || prop.warpSize!=32) throw std::runtime_error("gfx1030/gfx1031 only");
     Dev<char> w(bytes), q(k::native_q8_1_bytes(in)*nc); Dev<float> xd(x.size()),out(n);
     constexpr int ne=(128<<20)/4; Dev<unsigned> ev(ne);
     ck(hipMemcpy(w.p,data.data(),bytes,hipMemcpyHostToDevice)); ck(hipMemcpy(xd.p,x.data(),x.size()*4,hipMemcpyHostToDevice));

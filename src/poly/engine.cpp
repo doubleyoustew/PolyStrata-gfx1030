@@ -3698,8 +3698,7 @@ void Engine::trim() {
     };
     std::vector<Held> held;
     const bool answered = std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; });
-    const bool release = pool_ || release_expert_pages(); // an explicit/automatic RAM budget still applies
-    for (int il = 0; release && il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
+    for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
         if (layers_[(size_t) il].moe)
             for (int e = 0; e < n_expert_; ++e)
                 if (layers_[(size_t) il].slot[(size_t) e]) {

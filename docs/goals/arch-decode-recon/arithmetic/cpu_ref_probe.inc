@@ -189,8 +189,9 @@ void run_cpu_ref(const Model& m, bool suite) {
 #if defined(CP_HIP)
     hipDeviceProp_t props{};
     ck(hipGetDeviceProperties(&props, 0));
-    require(std::string(props.gcnArchName).substr(0, 7) == "gfx1031" && props.warpSize == 32,
-            "candidate requires wave32 gfx1031");
+    require((std::string(props.gcnArchName).substr(0, 7) == "gfx1030" ||
+             std::string(props.gcnArchName).substr(0, 7) == "gfx1031") && props.warpSize == 32,
+            "candidate requires wave32 gfx1030/gfx1031");
     std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
 #endif
     std::printf("model=%s bytes=%llu\n", m.file.path().c_str(), static_cast<unsigned long long>(m.file.file_size()));

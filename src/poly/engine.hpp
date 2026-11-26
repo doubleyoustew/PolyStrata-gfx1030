@@ -536,8 +536,6 @@ protected:
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
     /// the state (save_state(), load_state()).  load_extra() gets the position the state is for.
     virtual size_t extra_bytes() const { return 0; }
-    /// Whether trim() may discard cached experts' mapped file pages. Explicit RAM budgets still apply.
-    virtual bool release_expert_pages() const { return true; }
     virtual void load_extra(const uint8_t* src, int64_t pos) { (void) src, (void) pos; }
     /// One card's checkpoint after save_state() selected the card and joined st_. The default saves each layer.
     virtual void save_card_state(uint8_t* dst);

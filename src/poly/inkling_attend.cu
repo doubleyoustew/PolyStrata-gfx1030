@@ -1226,28 +1226,25 @@ bool try_attend_compact_suffix_h2(const Attend& a, V4View v4, float* scratch, cu
 void attend_flash(const Attend& a, cudaStream_t st) {
     if (a.n <= 0) return;
     const dim3 grid(div_up(a.n, kTokens), kKv);
-    static const int lane_arch = [] {
+    static const bool lane_prob = [] {
         const char* value = std::getenv("STRATA_INKLING_LANE_PROB");
-        if (!value || value[0] != '1' || value[1] != '\0') return 0;
+        if (!value || value[0] != '1' || value[1] != '\0') return false;
         int device = 0;
         cudaDeviceProp prop{};
         cudaError_t error = cudaGetDevice(&device);
         if (error == cudaSuccess) error = cudaGetDeviceProperties(&prop, device);
         if (error != cudaSuccess)
             throw std::runtime_error(std::string("Inkling lane probabilities: ") + cudaGetErrorString(error));
-        const int arch = kernels::gfx_arch_is(prop.gcnArchName, "gfx1030") ? 1030 :
-                         kernels::gfx_arch_is(prop.gcnArchName, "gfx1031") ? 1031 : 0;
-        if (arch)
-            std::fprintf(stderr, "strata-poly: STRATA_INKLING_LANE_PROB=1: lane-owned FP32 flash probabilities on gfx%d\n",
-                         arch);
-        return arch;
+        if (!kernels::gfx_arch_is(prop.gcnArchName, "gfx1030") &&
+            !kernels::gfx_arch_is(prop.gcnArchName, "gfx1031")) return false;
+        std::fputs("strata-poly: STRATA_INKLING_LANE_PROB=1: lane-owned FP32 flash probabilities on gfx1030/gfx1031\n", stderr);
+        return true;
     }();
-    static const bool lane_prob = lane_arch != 0;
     static const bool lean = [] {
         const char* value = std::getenv("STRATA_INKLING_FLASH_LEAN");
         if (!value || value[0] != '1' || value[1] != '\0') return false;
-        if (!lane_prob || lane_arch != 1031) {
-            std::fputs("strata-poly: STRATA_INKLING_FLASH_LEAN=1 needs STRATA_INKLING_LANE_PROB=1 on gfx1031; ignored\n",
+        if (!lane_prob) {
+            std::fputs("strata-poly: STRATA_INKLING_FLASH_LEAN=1 needs STRATA_INKLING_LANE_PROB=1 on gfx1030/gfx1031; ignored\n",
                        stderr);
             return false;
         }
@@ -1257,8 +1254,8 @@ void attend_flash(const Attend& a, cudaStream_t st) {
     static const bool half = [] {
         const char* value = std::getenv("STRATA_INKLING_FLASH_H2");
         if (!value || value[0] != '1' || value[1] != '\0') return false;
-        if (!lane_prob || lane_arch != 1031) {
-            std::fputs("strata-poly: STRATA_INKLING_FLASH_H2=1 needs STRATA_INKLING_LANE_PROB=1 on gfx1031; ignored\n",
+        if (!lane_prob) {
+            std::fputs("strata-poly: STRATA_INKLING_FLASH_H2=1 needs STRATA_INKLING_LANE_PROB=1 on gfx1030/gfx1031; ignored\n",
                        stderr);
             return false;
         }

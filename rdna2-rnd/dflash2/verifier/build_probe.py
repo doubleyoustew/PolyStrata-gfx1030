@@ -138,8 +138,8 @@ def main():
     subprocess.run(["ninja", "-j", str(a.jobs), "strata-poly"], cwd=build, check=True)
     commands = subprocess.check_output(["ninja", "-t", "commands", "strata-poly"], cwd=build, text=True)
     [link] = [shlex.split(l) for l in commands.splitlines() if " --hip-link " in l and " -o strata-poly " in l]
-    if "--offload-arch=gfx1031" not in link:
-        raise ValueError("expected RX 6700 XT (gfx1031) HIP build")
+    if not any(f"--offload-arch={arch}" in link for arch in ("gfx1030", "gfx1031")):
+        raise ValueError("expected gfx1030/gfx1031 HIP build")
     out.mkdir(parents=True, exist_ok=False)
     overlay(out, a.trace)
     link = link[2:-2] if link[:2] == [":", "&&"] and link[-2:] == ["&&", ":"] else link
